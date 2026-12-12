@@ -11,13 +11,16 @@ import asyncio
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 
 from portal.auth import require_admin, require_admin_csrf
 from portal.config import settings
 from portal.routers.admin import templates
 from portal.tasks import track_task
-from portal.translations.providers.local import get_download_progress, trigger_download
+from portal.translations.metrics import translation_metrics
+from portal.translations.providers.local import get_download_progress, loaded_model_ids, trigger_download
 from portal.translations.registry import LOCAL_TRANSLATION_MODELS
+from portal.translations.worker import SCHEDULERS
 from portal.utils import safe_redirect
 
 router = APIRouter()
@@ -45,15 +48,22 @@ def can_download(model: str) -> bool:
     return model in LOCAL_TRANSLATION_MODELS or settings.local_translation_allows(model)
 
 
+def _percent(progress: dict) -> int:
+    total = progress.get("total") or 0
+    percent = min(100, round(progress.get("n", 0) * 100 / total)) if total else 0
+    if progress.get("files_done", 0) < progress.get("files_total", 0):
+        percent = min(percent, 99)
+    return percent
+
+
 def _row(model_id: str, offered: bool) -> ModelRow:
     entry = LOCAL_TRANSLATION_MODELS.get(model_id)
     progress = get_download_progress(model_id)
-    total = progress.get("total") or 0
     return ModelRow(
         id=model_id,
         offered=offered,
         status=progress.get("status", ""),
-        percent=min(100, round(progress.get("n", 0) * 100 / total)) if total else 0,
+        percent=_percent(progress),
         rate_mb=round((progress.get("rate") or 0) / (1024 * 1024), 1),
         error=progress.get("error", ""),
         languages=len(entry.languages) if entry else None,
@@ -72,12 +82,59 @@ def model_rows() -> list[ModelRow]:
     ]
 
 
+@dataclass(frozen=True)
+class EngineRow:
+    provider: str
+    covers: str
+    running: int
+    capacity: int
+    waiting: int
+
+
+@dataclass(frozen=True)
+class LoadedModelRow:
+    id: str
+    approx_ram_mb: int | None
+
+
+def _covers(part: str) -> str:
+    if part.startswith("event-"):
+        return f"Event {part.removeprefix('event-')}"
+    return part or "All rooms"
+
+
+def engine_rows() -> list[EngineRow]:
+    return [
+        EngineRow(provider, _covers(part), scheduler.running, scheduler.capacity, scheduler.waiting())
+        for (provider, part), scheduler in sorted(SCHEDULERS.items())
+    ]
+
+
+def loaded_model_rows() -> list[LoadedModelRow]:
+    rows = []
+    for model_id in loaded_model_ids():
+        entry = LOCAL_TRANSLATION_MODELS.get(model_id)
+        rows.append(LoadedModelRow(model_id, entry.approx_ram_mb if entry else None))
+    return rows
+
+
 @router.get(PAGE_PATH, dependencies=[Depends(require_admin)])
 async def translation_models_page(request: Request):
+    loaded = loaded_model_rows()
     return templates.TemplateResponse(
         request,
         "admin/translation_models.html",
-        {"models": model_rows()},
+        {
+            "models": model_rows(),
+            "engines": engine_rows(),
+            "model_stats": translation_metrics.by_model(),
+            "loaded_models": loaded,
+            "loaded_ram_mb": sum(row.approx_ram_mb or 0 for row in loaded),
+            "window_minutes": round(translation_metrics.window / 60),
+            "metrics_complete": translation_metrics.complete,
+            "max_outcomes": translation_metrics.max_outcomes,
+            "lag_budget": settings.translation_max_lag_seconds or None,
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -85,12 +142,15 @@ async def translation_models_page(request: Request):
 @router.get(f"{PAGE_PATH}progress", dependencies=[Depends(require_admin)])
 async def translation_models_progress():
     rows = await asyncio.to_thread(model_rows)
-    return {
-        "models": {
-            row.id: {"status": row.status, "percent": row.percent, "rate_mb": row.rate_mb, "error": row.error}
-            for row in rows
-        }
-    }
+    return JSONResponse(
+        {
+            "models": {
+                row.id: {"status": row.status, "percent": row.percent, "rate_mb": row.rate_mb, "error": row.error}
+                for row in rows
+            }
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post(f"{PAGE_PATH}download", dependencies=[Depends(require_admin), Depends(require_admin_csrf)])

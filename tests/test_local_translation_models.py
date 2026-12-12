@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -288,14 +289,14 @@ def test_a_failed_download_says_it_did_not_finish(hub_cache):
 
 def test_an_earlier_version_on_disk_shows_the_model_as_outdated(hub_cache):
     assert get_download_progress(M2M) == {}
-    _snapshot(hub_cache, EARLIER_REVISION, {"model.bin": (b"old", b"old")})
+    _snapshot(hub_cache, EARLIER_REVISION, {"config.json": (b"{}", b"{}"), "model.bin": (b"old", b"old")})
     assert get_download_progress(M2M) == {"status": "outdated"}
     _snapshot(hub_cache, M2M100_418M.hf_revision, {"model.bin": (b"new", b"new")})
     assert get_download_progress(M2M)["status"] == "completed"
 
 
 def test_rooms_keep_the_earlier_version_until_an_admin_updates_it(hub_cache, monkeypatch, caplog):
-    earlier = _snapshot(hub_cache, EARLIER_REVISION, {"model.bin": (b"old", b"old")})
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, {"config.json": (b"{}", b"{}"), "model.bin": (b"old", b"old")})
     monkeypatch.delitem(local._loaded_models, M2M, raising=False)
     with (
         patch("ctranslate2.Translator") as translator,
@@ -306,6 +307,78 @@ def test_rooms_keep_the_earlier_version_until_an_admin_updates_it(hub_cache, mon
     local._loaded_models.pop(M2M)
     assert translator.call_args.args == (str(earlier),)
     assert f"revision {M2M100_418M.hf_revision[:12]} is not downloaded yet" in caplog.text
+
+
+def test_an_incomplete_earlier_snapshot_is_passed_over_for_a_complete_one(hub_cache, monkeypatch):
+    complete = _snapshot(hub_cache, EARLIER_REVISION, {"config.json": (b"{}", b"{}"), "model.bin": (b"old", b"old")})
+    incomplete = _snapshot(hub_cache, "1" * 40, {"config.json": (b"{}", b"{}")})
+    os.utime(complete, (1, 1))
+    os.utime(incomplete, (2, 2))
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(complete),)
+
+
+def test_rooms_do_not_load_a_revision_that_is_still_downloading(hub_cache, monkeypatch):
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, {"config.json": (b"{}", b"{}"), "model.bin": (b"old", b"old")})
+    _snapshot(hub_cache, M2M100_418M.hf_revision, {"config.json": (b"{}", b"{}"), "model.bin": (b"new", b"new")})
+    monkeypatch.setitem(local._download_progress, M2M, {"status": "downloading"})
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(earlier),)
+
+
+def test_an_update_unloads_the_earlier_revision_so_rooms_pick_up_the_new_one(hub_cache, monkeypatch):
+    snapshot = _snapshot(
+        hub_cache, M2M100_418M.hf_revision, {"config.json": (b"{}", b"{}"), "model.bin": (b"new", b"new")}
+    )
+    monkeypatch.setitem(
+        local._loaded_models, M2M, local.ModelEntry(model=None, tokenizer=None, last_used=0, path="/earlier/revision")
+    )
+    with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)):
+        trigger_download(M2M)
+    assert local._download_progress[M2M]["status"] == "completed"
+    assert M2M not in local._loaded_models
+
+
+def test_a_model_already_on_the_new_revision_stays_loaded_after_an_update(hub_cache, monkeypatch):
+    snapshot = _snapshot(
+        hub_cache, M2M100_418M.hf_revision, {"config.json": (b"{}", b"{}"), "model.bin": (b"new", b"new")}
+    )
+    loaded = local.ModelEntry(model=None, tokenizer=None, last_used=0, path=str(snapshot))
+    monkeypatch.setitem(local._loaded_models, M2M, loaded)
+    with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)):
+        trigger_download(M2M)
+    assert local._loaded_models[M2M] is loaded
+
+
+def test_copied_files_are_checked_against_the_hub_checksums(hub_cache):
+    snapshot = hub_cache / "copies"
+    snapshot.mkdir()
+    (snapshot / "config.json").write_bytes(b"{}")
+    (snapshot / "model.bin").write_bytes(b"tampered")
+    digests = {"model.bin": hashlib.sha256(b"weights").hexdigest()}
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(snapshot)),
+        patch.object(local, "_expected_lfs_digests", return_value=digests) as lookup,
+    ):
+        trigger_download(M2M)
+    assert sorted(lookup.call_args.args[2]) == ["config.json", "model.bin"]
+    assert local._download_progress[M2M]["status"] == "error"
+    assert not (snapshot / "model.bin").exists()
+    assert (snapshot / "config.json").exists()
+
+
+def test_progress_stays_below_full_until_every_file_has_arrived():
+    from portal.routers.translation_models import _percent
+
+    assert _percent({"n": 50, "total": 50, "files_done": 1, "files_total": 3}) == 99
+    assert _percent({"n": 50, "total": 50, "files_done": 3, "files_total": 3}) == 100
+    assert _percent({"n": 25, "total": 50}) == 50
 
 
 def test_a_model_never_downloaded_still_does_not_load(hub_cache, monkeypatch):
@@ -499,6 +572,7 @@ async def test_download_progress_is_reported_to_admins_only(people, offered):
             res = await client.get("/admin/translation-models/progress")
     assert refused.status_code == 403
     assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
     models = res.json()["models"]
     assert list(models) == [NLLB, OWN_BUILD, MADLAD, M2M, "m2m100_1.2B"]
     assert models[M2M] == {"status": "downloading", "percent": 25, "rate_mb": 2.0, "error": ""}
