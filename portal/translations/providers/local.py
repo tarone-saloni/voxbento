@@ -118,6 +118,10 @@ class ChecksumMismatchError(Exception):
     pass
 
 
+class IncompleteSnapshotError(Exception):
+    pass
+
+
 def _sha256(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -155,10 +159,13 @@ def _verify_checksums(snapshot: str, repo: str, revision: str) -> None:
 
 
 _REQUIRED_FILES = ("config.json", "model.bin")
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "sentencepiece.bpe.model", "spiece.model", "vocab.json")
 
 
 def _complete(snapshot: Path) -> bool:
-    return all((snapshot / name).is_file() for name in _REQUIRED_FILES)
+    return all((snapshot / name).is_file() for name in _REQUIRED_FILES) and any(
+        (snapshot / name).is_file() for name in _TOKENIZER_FILES
+    )
 
 
 def _earlier_snapshot(model_size: str) -> str | None:
@@ -215,6 +222,8 @@ def trigger_download(model_size: str):
 
         snapshot = snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
         _verify_checksums(snapshot, hf_repo_id, rev)
+        if not _complete(Path(snapshot)):
+            raise IncompleteSnapshotError(snapshot)
         with _load_lock:
             with _model_lock:
                 loaded = _loaded_models.get(model_size)
@@ -323,10 +332,10 @@ def get_model_and_tokenizer(model_size: str):
             # Only an Admin downloads a model (#1191), so a room translating never fetches one.
             hf_repo_id, rev = _hf_source(model_size)
             with _progress_lock:
-                downloading = _download_progress.get(model_size, {}).get("status") == "downloading"
+                unusable = _download_progress.get(model_size, {}).get("status") in ("downloading", "error")
             try:
-                if downloading:
-                    raise LocalEntryNotFoundError(f"{model_size} is still downloading or being verified")
+                if unusable:
+                    raise LocalEntryNotFoundError(f"{model_size} is downloading or failed verification")
                 local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
             except LocalEntryNotFoundError:
                 local_model_path = _earlier_snapshot(model_size)

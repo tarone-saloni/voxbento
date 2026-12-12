@@ -51,7 +51,7 @@ def can_download(model: str) -> bool:
 def _percent(progress: dict) -> int:
     total = progress.get("total") or 0
     percent = min(100, round(progress.get("n", 0) * 100 / total)) if total else 0
-    if progress.get("files_done", 0) < progress.get("files_total", 0):
+    if progress.get("status") == "downloading" or progress.get("files_done", 0) < progress.get("files_total", 0):
         percent = min(percent, 99)
     return percent
 
